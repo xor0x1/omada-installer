@@ -1,0 +1,85 @@
+---
+- name: "Download {{ omada_package_stage }} Omada package"
+  ansible.builtin.get_url:
+    url: "{{ omada_package_url }}"
+    dest: "/tmp/{{ omada_package_url | urlsplit('path') | basename }}"
+    checksum: "{{ 'sha256:' ~ omada_package_sha256 if omada_package_sha256 | length > 0 else omit }}"
+    timeout: 600
+    mode: '0644'
+
+- name: Check Omada data directory
+  ansible.builtin.stat:
+    path: /opt/tplink/EAPController/data
+  register: omada_data
+
+- name: Create backup directory
+  ansible.builtin.file:
+    path: "{{ omada_backup_dir }}"
+    state: directory
+    mode: '0750'
+  when: omada_data.stat.exists
+
+- name: Stop Omada before backup
+  ansible.builtin.service:
+    name: tpeap
+    state: stopped
+  when: omada_data.stat.exists
+
+- name: "Back up Omada data before {{ omada_package_stage }} installation"
+  ansible.builtin.command: >-
+    tar -czf
+    {{ omada_backup_dir }}/omada-backup-{{ ansible_date_time.iso8601_basic_short }}-{{ omada_package_stage }}.tar.gz
+    -C /opt/tplink/EAPController data
+  when: omada_data.stat.exists
+
+- name: List existing Omada backups
+  ansible.builtin.find:
+    paths: "{{ omada_backup_dir }}"
+    patterns: omada-backup-*.tar.gz
+    file_type: file
+  register: omada_backups
+  when: omada_data.stat.exists
+
+- name: Keep only the five newest backups
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ (omada_backups.files | sort(attribute='mtime', reverse=true))[5:] }}"
+  when:
+    - omada_data.stat.exists
+    - omada_backups.files | length > 5
+
+- name: "Install {{ omada_package_stage }} Omada package"
+  ansible.builtin.apt:
+    deb: "/tmp/{{ omada_package_url | urlsplit('path') | basename }}"
+    state: present
+
+- name: Enable Omada service
+  ansible.builtin.service:
+    name: tpeap
+    enabled: true
+    state: started
+
+- name: Read installed package version after the stage
+  ansible.builtin.command: dpkg-query -W -f='${Version}' omadac
+  register: omada_stage_package
+  changed_when: false
+
+- name: Verify intermediate Omada 6.3 installation
+  ansible.builtin.assert:
+    that:
+      - omada_stage_package.stdout is match('^6\\.3(\\.|$)')
+    fail_msg: "Expected Omada 6.3, found {{ omada_stage_package.stdout }}"
+  when: omada_package_stage == 'intermediate'
+
+- name: Wait for intermediate Omada API
+  ansible.builtin.uri:
+    url: https://127.0.0.1:8043/api/info
+    validate_certs: false
+    return_content: false
+    timeout: 10
+  register: omada_api
+  until: omada_api.status == 200
+  retries: 60
+  delay: 10
+  when: omada_package_stage == 'intermediate'

@@ -1,77 +1,320 @@
 ---
-# TP-Link Omada Software Controller - Installer
-# https://github.com/monsn0/omada-installer
-
-- name: Omada Installer
+- name: Install or upgrade TP-Link Omada Software Controller
   hosts: all
   become: true
+  gather_facts: true
+  vars:
+    omada_url: ""
+    omada_sha256: ""
+    omada_ufw_allow_cidr: ""
+    omada_download_page: "https://support.omadanetworks.com/us/download/software/omada-controller/"
+    omada_download_html: "/tmp/omada-controller-downloads.html"
+    omada_backup_dir: "/var/backups/omada"
+    omada_supported_releases:
+      - focal
+      - jammy
+      - noble
+      - oracular
+      - plucky
+      - bookworm
+
+  pre_tasks:
+    - name: Validate operating system and architecture
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution_release in omada_supported_releases
+          - ansible_architecture in ['x86_64', 'aarch64']
+        fail_msg: "Unsupported system: {{ ansible_distribution }} {{ ansible_distribution_release }} {{ ansible_architecture }}"
+
+    - name: Set package and repository variables
+      ansible.builtin.set_fact:
+        omada_arch_pattern: "{{ 'linux_x64' if ansible_architecture == 'x86_64' else 'linux_arm64' }}"
+        omada_java_package: "{{ 'openjdk-17-jre-headless' if ansible_distribution == 'Debian' else 'openjdk-21-jre-headless' }}"
+        mongodb_repo_distro: "{{ 'debian' if ansible_distribution == 'Debian' else 'ubuntu' }}"
+        mongodb_repo_component: "{{ 'main' if ansible_distribution == 'Debian' else 'multiverse' }}"
+        mongodb_repo_codename: "{{ 'noble' if ansible_distribution_release in ['oracular', 'plucky'] else ansible_distribution_release }}"
+
+    - name: Check Omada installation directory
+      ansible.builtin.stat:
+        path: /opt/tplink/EAPController
+      register: omada_directory
+
+    - name: Read installed Omada package version
+      ansible.builtin.command: dpkg-query -W -f='${Version}' omadac
+      register: omada_package
+      changed_when: false
+      failed_when: false
+
+    - name: Set current installation facts
+      ansible.builtin.set_fact:
+        omada_is_installed: "{{ omada_directory.stat.exists or omada_package.rc == 0 }}"
+        omada_installed_version: "{{ omada_package.stdout | regex_search('^[0-9]+(\\.[0-9]+)*') | default('') }}"
+
+    - name: Install dependencies
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - gnupg
+          - curl
+          - jq
+          - lsb-release
+          - apt-transport-https
+          - coreutils
+          - grep
+          - sed
+          - gawk
+          - tar
+          - xz-utils
+          - jsvc
+        state: present
+        update_cache: true
+        install_recommends: false
+      tags: dependencies
+
+    - name: Install Java runtime
+      ansible.builtin.apt:
+        name: "{{ omada_java_package }}"
+        state: present
+      tags: dependencies
+
+    - name: List Java alternatives
+      ansible.builtin.command: update-alternatives --list java
+      register: java_alternatives
+      changed_when: false
+      failed_when: false
+      when: ansible_distribution == 'Ubuntu'
+      tags: dependencies
+
+    - name: Select Java 21 on Ubuntu
+      ansible.builtin.command: >-
+        update-alternatives --set java
+        {{ java_alternatives.stdout_lines | select('search', 'java-21-openjdk') | first }}
+      when:
+        - ansible_distribution == 'Ubuntu'
+        - java_alternatives.stdout_lines | select('search', 'java-21-openjdk') | list | length > 0
+      tags: dependencies
+
+    - name: Configure MongoDB 8.0 for a new installation
+      when: not omada_is_installed | bool
+      tags: mongodb
+      block:
+        - name: Check CPU support for MongoDB
+          ansible.builtin.command: lscpu
+          register: cpu_information
+          changed_when: false
+
+        - name: Require AVX support
+          ansible.builtin.assert:
+            that:
+              - "'avx' in cpu_information.stdout | lower"
+            fail_msg: "MongoDB 8.0 requires a CPU with AVX support"
+
+        - name: Check MongoDB repository key
+          ansible.builtin.stat:
+            path: /usr/share/keyrings/mongodb-server-8.0.gpg
+          register: mongodb_keyring
+
+        - name: Download MongoDB repository key
+          ansible.builtin.get_url:
+            url: https://www.mongodb.org/static/pgp/server-8.0.asc
+            dest: /tmp/mongodb-server-8.0.asc
+            mode: '0644'
+          register: mongodb_key_download
+
+        - name: Install MongoDB repository key
+          ansible.builtin.command: >-
+            gpg --dearmor --yes
+            --output /usr/share/keyrings/mongodb-server-8.0.gpg
+            /tmp/mongodb-server-8.0.asc
+          when: mongodb_key_download.changed or not mongodb_keyring.stat.exists
+
+        - name: Add MongoDB 8.0 repository
+          ansible.builtin.apt_repository:
+            repo: >-
+              deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg]
+              https://repo.mongodb.org/apt/{{ mongodb_repo_distro }}
+              {{ mongodb_repo_codename }}/mongodb-org/8.0 {{ mongodb_repo_component }}
+            filename: mongodb-org-8.0
+            state: present
+            update_cache: true
+
+        - name: Pin MongoDB 8.0 packages
+          ansible.builtin.copy:
+            dest: /etc/apt/preferences.d/mongodb-org-8.0.pref
+            mode: '0644'
+            content: |
+              Package: mongodb-org*
+              Pin: version 8.0*
+              Pin-Priority: 1001
+
+        - name: Remove conflicting distribution MongoDB packages
+          ansible.builtin.apt:
+            name:
+              - mongodb-server-core
+              - mongodb-server
+              - mongodb-clients
+              - mongo-tools
+              - mongodb
+            state: absent
+            purge: true
+            autoremove: true
+
+        - name: Install MongoDB 8.0
+          ansible.builtin.apt:
+            name: mongodb-org
+            state: present
+            update_cache: true
+
+        - name: Restrict MongoDB to localhost
+          ansible.builtin.lineinfile:
+            path: /etc/mongod.conf
+            regexp: '^\s*bindIp\s*:'
+            line: '  bindIp: 127.0.0.1'
+            insertafter: '^net\s*:'
+            backup: true
+
+        - name: Enable MongoDB
+          ansible.builtin.service:
+            name: mongod
+            enabled: true
+            state: started
+
   tasks:
+    - name: Download Omada package index
+      ansible.builtin.uri:
+        url: "{{ omada_download_page }}"
+        dest: "{{ omada_download_html }}"
+        return_content: false
+        headers:
+          User-Agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/125 Safari/537.36"
+      tags: omadac
 
-  - name: Install and update dependencies
-    apt:
-      name:
-        - adduser
-        - curl
-        - gnupg
-        - openjdk-21-jre-headless
-        - jsvc
-        - xz-utils
-      state: latest
-      update_cache: true
-    tags: always
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Select latest overall and 6.3 package URLs
+      ansible.builtin.shell: |
+        set -o pipefail
+        grep -oP "https://static\\.tp-link\\.com/[^\"' )]*{{ omada_arch_pattern }}[^\"' )]*\\.deb" "{{ omada_download_html }}" \
+          | sort -u \
+          | awk -v release="{{ item }}" '{ v=$0; sub(/.*_v/,"",v); sub(/_.*/,"",v); if (release == "" || index(v, release ".") == 1) print v "\t" $0 }' \
+          | sort -V \
+          | tail -n1 \
+          | cut -f2-
+      args:
+        executable: /bin/bash
+      loop:
+        - ""
+        - "6.3"
+      register: omada_discovered_urls
+      changed_when: false
+      tags: omadac
 
-  - name: Add MongoDB 8.0 APT key
-    apt_key:
-      url: https://www.mongodb.org/static/pgp/server-8.0.asc
-      keyring: /usr/share/keyrings/mongodb-server-8.0.gpg
-    tags: mongodb
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Set target and intermediate package URLs
+      ansible.builtin.set_fact:
+        omada_target_package_url: "{{ omada_url if omada_url | length > 0 else omada_discovered_urls.results[0].stdout }}"
+        omada_intermediate_package_url: "{{ omada_discovered_urls.results[1].stdout }}"
 
-  - name: Add MongoDB 8.0 APT repository
-    apt_repository:
-      repo: "deb [ arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://repo.mongodb.org/apt/ubuntu {{ ansible_distribution_release }}/mongodb-org/8.0 multiverse"
-      filename: mongodb-org-8.0
-      state: present
-      update_cache: true
-    tags: mongodb
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Extract target package version
+      ansible.builtin.set_fact:
+        omada_target_version: "{{ omada_target_package_url | regex_search('_v[0-9]+(\\.[0-9]+)*') | default('') | regex_replace('^_v', '') }}"
 
-  - name: Install MongoDB 8.0
-    apt:
-      name:
-        - mongodb-org
-      state: latest
-    tags: mongodb
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Validate target package
+      ansible.builtin.assert:
+        that:
+          - omada_target_package_url is match('.*\\.deb(\\?.*)?$')
+          - omada_target_version | length > 0
+          - not omada_is_installed | bool or omada_installed_version | length > 0 or omada_target_version is not match('^6\\.4(\\.|$)')
+        fail_msg: "Could not determine the target or installed Omada version"
 
-  - name: Obtain latest Omada SDN Controller package URL
-    shell: >
-      curl -fsSL https://support.omadanetworks.com/us/product/omada-software-controller/?resourceType=download |
-      grep -oPi '<a[^>]*href="\K[^"]*linux_x64_[0-9]*\.deb[^"]*' |
-      head -n 1
-    args:
-      warn: false
-    register: omada_pkg_url
-    tags: omadac
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Prevent an automatic downgrade
+      ansible.builtin.assert:
+        that:
+          - omada_target_version is version(omada_installed_version, '>=')
+        fail_msg: "Refusing to downgrade Omada from {{ omada_installed_version }} to {{ omada_target_version }}"
+      when:
+        - omada_url | length == 0
+        - omada_installed_version | length > 0
 
-  - name: Download latest Omada SDN Controller
-    get_url:
-      url: "{{ omada_pkg_url.stdout }}"
-      dest: "/tmp/{{ omada_pkg_url.stdout | basename }}"
-    tags: omadac
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Check whether Omada 6.3 is required
+      ansible.builtin.set_fact:
+        omada_needs_intermediate: >-
+          {{ omada_is_installed | bool
+             and omada_target_version is match('^6\\.4(\\.|$)')
+             and omada_installed_version is version('6.3', '<') }}
 
-  - name: Install Omada SDN Controller
-    apt:
-      deb: "/tmp/{{ omada_pkg_url.stdout | basename }}"
-    tags: omadac
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Validate intermediate package URL
+      ansible.builtin.assert:
+        that:
+          - omada_intermediate_package_url | length > 0
+        fail_msg: "No Omada 6.3 package was found on the download page"
+      when: omada_needs_intermediate | bool
 
-  - name: Result
-    debug:
-      msg: >-
-        Omada Software Controller has been successfully installed! :)
-        Please visit https://{{ ansible_default_ipv4['address'] }}:8043 to complete the inital setup wizard.
-    when: ansible_distribution == "Ubuntu" and ansible_distribution_major_version in ["20", "22", "24"]
+    - name: Check Java version
+      ansible.builtin.command: java -version
+      register: omada_java_version
+      changed_when: false
+      failed_when: false
+      when: omada_target_version is match('^6\\.4(\\.|$)')
+
+    - name: Require Java 21 or newer for Omada 6.4
+      ansible.builtin.assert:
+        that:
+          - (omada_java_version.stdout ~ omada_java_version.stderr) is search('version "(?:2[1-9]|[3-9][0-9])(?:\\.|")')
+        fail_msg: "Omada 6.4 requires 64-bit Java 21 or newer"
+      when: omada_target_version is match('^6\\.4(\\.|$)')
+
+    - name: Check MongoDB version
+      ansible.builtin.command: mongod --version
+      register: omada_mongodb_version_output
+      changed_when: false
+      failed_when: false
+      when: omada_target_version is match('^6\\.4(\\.|$)')
+
+    - name: Extract MongoDB version
+      ansible.builtin.set_fact:
+        omada_mongodb_version: "{{ omada_mongodb_version_output.stdout | regex_search('(?<=db version v)[0-9.]+') | default('') }}"
+      when: omada_target_version is match('^6\\.4(\\.|$)')
+
+    - name: Require a supported MongoDB version for Omada 6.4
+      ansible.builtin.assert:
+        that:
+          - omada_mongodb_version | length > 0
+          - omada_mongodb_version is version('4.4', '>=')
+          - omada_mongodb_version is version('9.0', '<')
+        fail_msg: "Omada 6.4 requires MongoDB 4.4 through 8.x"
+      when: omada_target_version is match('^6\\.4(\\.|$)')
+
+    - name: Install intermediate Omada 6.3
+      ansible.builtin.include_tasks: omada-install-package.yml
+      vars:
+        omada_package_url: "{{ omada_intermediate_package_url }}"
+        omada_package_sha256: ""
+        omada_package_stage: intermediate
+      when: omada_needs_intermediate | bool
+      tags: omadac
+
+    - name: Install target Omada release
+      ansible.builtin.include_tasks: omada-install-package.yml
+      vars:
+        omada_package_url: "{{ omada_target_package_url }}"
+        omada_package_sha256: "{{ omada_sha256 }}"
+        omada_package_stage: target
+      tags: omadac
+
+    - name: Install UFW when access restriction is requested
+      ansible.builtin.apt:
+        name: ufw
+        state: present
+      when: omada_ufw_allow_cidr | length > 0
+      tags: ufw
+
+    - name: Allow Omada web access from the selected network
+      ansible.builtin.ufw:
+        rule: allow
+        src: "{{ omada_ufw_allow_cidr }}"
+        port: '8043'
+        proto: tcp
+      when: omada_ufw_allow_cidr | length > 0
+      tags: ufw
+
+    - name: Show result
+      ansible.builtin.debug:
+        msg: "Omada {{ omada_target_version }} is installed. Open https://{{ ansible_default_ipv4.address }}:8043"
