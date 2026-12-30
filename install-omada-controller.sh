@@ -26,7 +26,7 @@ usage() {
 
 Опции:
   --omada-url URL         Прямая ссылка на .deb Omada (если указана — парсинг не используется)
-  --omada-sha256 SHA      SHA256 для .deb (опционально)
+  --omada-sha256 SHA      SHA256 для целевого .deb (опционально)
   --ufw-allow-cidr CIDR   Разрешить доступ к 8043 только из CIDR (например 192.168.0.0/16)
   --help                  Показать помощь
 USAGE
@@ -149,98 +149,147 @@ else
   info "MongoDB уже настроен, пропускаю установку"
 fi
 
-# ---- Получение ссылки Omada ----
-# Если URL задан – используем его
+# ---- Получение ссылок Omada ----
+DL_PAGE="https://support.omadanetworks.com/us/download/software/omada-controller/"
+case "$ARCH" in
+  amd64) ARCH_PATTERN="linux_x64" ;;
+  arm64) ARCH_PATTERN="linux_arm64" ;;
+  *) die "Неподдерживаемая архитектура: $ARCH" ;;
+esac
+PACKAGE_URLS=""
+
+load_package_urls() {
+  if [[ -n "$PACKAGE_URLS" ]]; then
+    return 0
+  fi
+
+  log "Парсинг ссылок Omada"
+  local html
+  html="$(CURL -fsSL --compressed -A "$UA" "$DL_PAGE" 2>/dev/null || true)"
+  PACKAGE_URLS="$(printf '%s' "$html" \
+    | grep -oP 'https://static\.tp-link\.com/[^"'"'"' )]*'"${ARCH_PATTERN}"'[^"'"'"' )]*\.deb' \
+    | sort -u || true)"
+  [[ -n "$PACKAGE_URLS" ]] || die "Не удалось найти .deb ссылки на странице загрузок. Укажите URL вручную: --omada-url <URL>"
+}
+
+latest_url_for_release() {
+  local release="${1:-}"
+  printf '%s\n' "$PACKAGE_URLS" \
+    | awk -v release="$release" '{ v=$0; sub(/.*_v/,"",v); sub(/_.*/,"",v); if (release == "" || index(v, release ".") == 1) print v"\t"$0 }' \
+    | sort -V \
+    | tail -n1 \
+    | cut -f2-
+}
+
 if [[ -n "$OMADA_URL" ]]; then
   info "Использую заданный URL Omada (.deb)"
   [[ "$OMADA_URL" =~ \.deb($|\?) ]] || die "Ожидался .deb: $OMADA_URL"
   DL_URL="$OMADA_URL"
 else
-  log "Парсинг ссылки Omada"
-  # API (getProductSoftwareList) требует авторизацию и отдаёт 401,
-  # поэтому парсим HTML страницы загрузок — там прямые ссылки на static.tp-link.com
-  DL_PAGE="https://support.omadanetworks.com/us/download/software/omada-controller/"
+  load_package_urls
+  DL_URL="$(latest_url_for_release)"
+  [[ -n "$DL_URL" ]] || die "Не удалось выбрать актуальную версию Omada"
+fi
 
-  if [[ "$ARCH" == "amd64" ]]; then
-    ARCH_PATTERN="linux_x64"
+TARGET_VER="$(ver_from_url "$DL_URL")"
+if [[ "$OMADA_INSTALLED" -eq 1 && -z "$TARGET_VER" ]]; then
+  die "Не удалось определить версию пакета. Используйте URL с версией в формате _vX.Y.Z"
+fi
+
+if [[ -z "$OMADA_URL" && -n "$INSTALLED_VER" && -n "$TARGET_VER" ]]; then
+  if [[ "$TARGET_VER" == "$INSTALLED_VER" ]]; then
+    info "Установлена актуальная версия $INSTALLED_VER — переустановка того же пакета."
+  elif dpkg --compare-versions "$TARGET_VER" lt "$INSTALLED_VER"; then
+    die "Найденная версия $TARGET_VER старше установленной $INSTALLED_VER (даунгрейд). Укажите URL вручную: --omada-url <URL>"
   else
-    ARCH_PATTERN="linux_arm64"
+    info "Доступно обновление: $INSTALLED_VER -> $TARGET_VER"
+  fi
+fi
+
+INTERMEDIATE_URL=""
+if [[ "$OMADA_INSTALLED" -eq 1 && "$TARGET_VER" =~ ^6\.4(\.|$) ]]; then
+  [[ -n "$INSTALLED_VER" ]] || die "Для обновления до 6.4 нужно определить установленную версию Omada"
+  if dpkg --compare-versions "$INSTALLED_VER" lt "6.3"; then
+    load_package_urls
+    INTERMEDIATE_URL="$(latest_url_for_release "6.3")"
+    [[ -n "$INTERMEDIATE_URL" ]] || die "Не удалось найти промежуточную версию Omada 6.3 на странице загрузок"
+    INTERMEDIATE_VER="$(ver_from_url "$INTERMEDIATE_URL")"
+    info "Для перехода с $INSTALLED_VER на $TARGET_VER сначала будет установлена Omada $INTERMEDIATE_VER"
+  fi
+fi
+
+install_omada_package() {
+  local url="$1"
+  local expected_sha="$2"
+  local file="/tmp/$(basename "${url%%\?*}")"
+  local down_sha backup_file
+
+  log "Скачиваю пакет: $url"
+  CURL -fL --retry 3 --connect-timeout 10 --max-time 600 \
+       --compressed -A "$UA" -o "$file" "$url"
+  info "Сохранено: $file"
+
+  if [[ -n "$expected_sha" ]]; then
+    log "Проверяю SHA256"
+    down_sha="$(sha256sum "$file" | awk '{print $1}')"
+    [[ "$down_sha" == "$expected_sha" ]] || die "Несовпадение SHA256 (ожидалось $expected_sha, получено $down_sha)"
   fi
 
-  html="$(CURL -fsSL --compressed -A "$UA" "$DL_PAGE" 2>/dev/null || true)"
+  OMADA_DATA="/opt/tplink/EAPController/data"
+  if [[ -d "$OMADA_DATA" ]]; then
+    BACKUP_DIR="/var/backups/omada"
+    mkdir -p "$BACKUP_DIR"
+    backup_file="$(mktemp "$BACKUP_DIR/omada-backup-$(date +%Y%m%d-%H%M%S)-XXXXXX.tar.gz")"
+    log "Создаю бэкап перед установкой: $backup_file"
 
-  # Извлекаем ВСЕ .deb ссылки нужной архитектуры и выбираем максимальную версию.
-  # Сортировка по версии из имени файла (после _v), а не по позиции на странице.
-  raw_url="$(printf '%s' "$html" \
-    | grep -oP 'https://static\.tp-link\.com/[^"'"'"' )]*'"${ARCH_PATTERN}"'[^"'"'"' )]*\.deb' \
-    | sort -u \
-    | awk '{ v=$0; sub(/.*_v/,"",v); sub(/_.*/,"",v); print v"\t"$0 }' \
-    | sort -V \
-    | tail -n1 \
-    | cut -f2- || true)"
-
-  [[ -n "$raw_url" ]] || die "Не удалось найти .deb ссылку на странице загрузок. Укажите URL вручную: --omada-url <URL>"
-
-  # Защита от даунгрейда / проверка актуальности при успешном парсинге
-  NEW_VER="$(ver_from_url "$raw_url")"
-  if [[ -n "$INSTALLED_VER" && -n "$NEW_VER" ]]; then
-    if [[ "$NEW_VER" == "$INSTALLED_VER" ]]; then
-      info "Установлена актуальная версия $INSTALLED_VER — переустановка того же пакета."
-    elif [[ "$(printf '%s\n%s\n' "$INSTALLED_VER" "$NEW_VER" | sort -V | tail -n1)" == "$INSTALLED_VER" ]]; then
-      die "Найденная версия $NEW_VER старше установленной $INSTALLED_VER (даунгрейд). Укажите URL вручную: --omada-url <URL>"
-    else
-      info "Доступно обновление: $INSTALLED_VER -> $NEW_VER"
+    if systemctl is-active --quiet tpeap 2>/dev/null; then
+      systemctl stop tpeap
     fi
+
+    tar -czf "$backup_file" -C /opt/tplink/EAPController data 2>/dev/null || die "Не удалось создать бэкап; установка остановлена"
+    info "Бэкап сохранён: $(du -h "$backup_file" | cut -f1)"
+    ls -t "$BACKUP_DIR"/omada-backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
   fi
 
-  DL_URL="$raw_url"
-fi
+  log "Устанавливаю Omada (.deb)"
+  apt-get install -y "$file"
+}
 
-# ---- Загрузка и установка ----
-FILE="/tmp/$(basename "$DL_URL")"
-log "Скачиваю пакет: $DL_URL"
-CURL -fL --retry 3 --connect-timeout 10 --max-time 600 \
-     --compressed -A "$UA" -o "$FILE" "$DL_URL"
-info "Сохранено: $FILE"
-
-if [[ -n "$OMADA_SHA" ]]; then
-  log "Проверяю SHA256"
-  DOWN_SHA="$(sha256sum "$FILE" | awk '{print $1}')"
-  [[ "$DOWN_SHA" == "$OMADA_SHA" ]] || die "Несовпадение SHA256 (ожидалось $OMADA_SHA, получено $DOWN_SHA)"
-fi
-
-# ---- Бэкап перед обновлением ----
-OMADA_DATA="/opt/tplink/EAPController/data"
-if [[ -d "$OMADA_DATA" ]]; then
-  BACKUP_DIR="/var/backups/omada"
-  mkdir -p "$BACKUP_DIR"
-  BACKUP_FILE="$BACKUP_DIR/omada-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-  log "Обнаружена существующая установка, создаю бэкап: $BACKUP_FILE"
-
-  # Останавливаем сервис для консистентности
-  if systemctl is-active --quiet tpeap 2>/dev/null; then
-    systemctl stop tpeap
-    RESTART_SVC=1
-  fi
-
-  tar -czf "$BACKUP_FILE" -C /opt/tplink/EAPController data 2>/dev/null || warn "Не удалось создать полный бэкап"
-  info "Бэкап сохранён: $(du -h "$BACKUP_FILE" | cut -f1)"
-
-  # Удаляем старые бэкапы (оставляем последние 5)
-  ls -t "$BACKUP_DIR"/omada-backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
-fi
-
-log "Устанавливаю Omada (.deb)"
-apt-get install -y "$FILE"
-
-# Перезапуск если останавливали
-[[ "${RESTART_SVC:-}" == "1" ]] && systemctl start tpeap || true
-
-# ---- Автозапуск + UFW ----
-if systemctl list-unit-files | grep -qiE 'omada|tpeap'; then
+enable_omada_service() {
+  local svc
   svc="$(systemctl list-unit-files | awk '/(omada|tpeap).*service/ {print $1; exit}')"
+  [[ -n "$svc" ]] || die "Сервис Omada не найден после установки"
   systemctl enable --now "$svc"
+}
+
+wait_for_omada() {
+  local version="$1"
+  local deadline=$((SECONDS + 600))
+  info "Жду полного запуска Omada $version (до 10 минут)"
+  while (( SECONDS < deadline )); do
+    if CURL -kfsS --connect-timeout 5 --max-time 10 https://127.0.0.1:8043/api/info >/dev/null 2>&1; then
+      log "Omada $version запущена"
+      return 0
+    fi
+    sleep 10
+  done
+  die "Omada $version не запустилась за 10 минут; целевая версия не устанавливалась"
+}
+
+if [[ -n "$INTERMEDIATE_URL" ]]; then
+  log "Этап 1/2: установка промежуточной версии $INTERMEDIATE_VER"
+  install_omada_package "$INTERMEDIATE_URL" ""
+  enable_omada_service
+  INSTALLED_VER="$(get_installed_omada_version)"
+  [[ "$INSTALLED_VER" =~ ^6\.3(\.|$) ]] || die "После промежуточного этапа обнаружена версия ${INSTALLED_VER:-неизвестно} вместо 6.3"
+  wait_for_omada "$INTERMEDIATE_VER"
+  log "Этап 2/2: установка целевой версии $TARGET_VER"
 fi
+
+install_omada_package "$DL_URL" "$OMADA_SHA"
+enable_omada_service
+
+# ---- UFW ----
 
 if [[ -n "$UFW_CIDR" ]]; then
   if command -v ufw >/dev/null 2>&1; then
